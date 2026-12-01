@@ -1,0 +1,111 @@
+name: Build APK
+
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# กดอัปโหลดรัวๆ ก็ไม่ชนกัน: รอบใหม่จะรอรอบเก่าจบก่อน (ไม่ตัดกลางทางตอนออก Release)
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+
+      # หาโปรเจกต์ให้เอง: ถ้ามีไฟล์ project*.zip ก็แตกซิป / ถ้าอัปโหลดไฟล์ที่แตกแล้วก็ใช้เลย
+      # (รองรับซิปที่มีโฟลเดอร์ครอบอีกชั้นด้วย)
+      - name: หาโปรเจกต์อัตโนมัติ
+        run: |
+          # ถ้ามีซิปหลายไฟล์ (project.zip, project_1.zip, ...) เลือกไฟล์เลขมากสุดให้เอง
+          ZIP=$(ls project*.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "ใช้ซิป: $ZIP"
+            rm -rf proj && mkdir proj
+            unzip -oq "$ZIP" -d proj
+          fi
+          SETTINGS=$(find . -maxdepth 3 -name 'settings.gradle*' -not -path './.git/*' | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::ไม่พบ settings.gradle.kts — ตรวจว่าอัปโหลด project.zip หรือไฟล์โปรเจกต์ครบ"
+            exit 1
+          fi
+          PROJ=$(dirname "$SETTINGS")
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "พบโปรเจกต์ที่: $PROJ"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: เตรียม Android SDK (ยอมรับสัญญา + ลงแพ็กเกจที่ขาดให้เอง)
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+          echo "sdk.dir=$SDK" > "$PROJ/local.properties"
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+
+      - name: Build APK (ลองซ้ำอัตโนมัติถ้าเครือข่ายสะดุด)
+        run: |
+          for i in 1 2 3; do
+            gradle assembleDebug --no-daemon --stacktrace -p "$PROJ" && exit 0
+            echo "::warning::รอบที่ $i ไม่สำเร็จ รอ 30 วินาทีแล้วลองใหม่"
+            sleep 30
+          done
+          exit 1
+
+      - name: รวบรวมไฟล์ APK
+        run: |
+          APK=$(find "$PROJ" -path '*build/outputs/apk/debug/*.apk' | head -n 1)
+          [ -n "$APK" ] || { echo "::error::ไม่พบไฟล์ APK"; exit 1; }
+          cp "$APK" FbsSignal.apk
+          ls -lh FbsSignal.apk
+
+      # สำรองไว้ในหน้า Actions ด้วย เผื่อขั้นตอน Release มีปัญหา
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FbsSignal-apk
+          path: FbsSignal.apk
+          retention-days: 30
+
+      - name: ออก Release + ลิงก์ดาวน์โหลด (สร้างเองทั้งหมด)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          URL="https://github.com/${{ github.repository }}/releases/latest/download/FbsSignal.apk"
+          WHEN=$(TZ=Asia/Bangkok date '+%d/%m/%Y %H:%M น.')
+          cat > notes.md <<NOTES
+          ดาวน์โหลด **FbsSignal.apk** แล้วติดตั้งทับของเดิมได้เลย (ข้อมูลไม่หาย)
+
+          - ลิงก์ติดตั้งตรง: $URL
+          - สร้างเมื่อ: $WHEN
+          - เวอร์ชัน: 1.0.${{ github.run_number }}
+          - โค้ดจาก commit: ${{ github.sha }}
+          NOTES
+          gh release delete latest --cleanup-tag -y || true
+          gh release create latest FbsSignal.apk \
+            --target "${{ github.sha }}" \
+            --title "FBS Signal (build ${{ github.run_number }})" \
+            --notes-file notes.md --latest
+          {
+            echo "## ✅ Build สำเร็จ"
+            echo ""
+            echo "เปิดลิงก์นี้บนมือถือเพื่อติดตั้ง:"
+            echo ""
+            echo "$URL"
+          } >> "$GITHUB_STEP_SUMMARY"
